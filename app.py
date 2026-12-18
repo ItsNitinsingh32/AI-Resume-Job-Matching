@@ -221,31 +221,44 @@ def register():
 
 @app.route("/admin_register", methods=["GET", "POST"])
 def admin_register():
+    cursor = db.cursor()
+    cursor.execute("SELECT COUNT(*) FROM admins")
+    admin_count = cursor.fetchone()[0]
+    cursor.close()
 
-    if request.method == "POST":
+    # First admin can be created during initial setup. After that, only
+    # an authenticated admin can create another administrator.
+    if admin_count > 0 and "admin_id" not in session:
+        return redirect(url_for("admin_login"))
 
-        name = request.form["name"]
-        email = request.form["email"]
-        password = request.form["password"]
+    if request.method == "GET":
+        return render_template("admin_register.html")
 
-        hashed_password = generate_password_hash(password)
+    name = request.form.get("name", "").strip()
+    email = request.form.get("email", "").strip().lower()
+    password = request.form.get("password", "")
 
-        cursor = db.cursor()
+    if not name or not email or len(password) < 8:
+        return "Enter a name, valid email and password of at least 8 characters.", 400
 
-        cursor.execute(
-            """
-            INSERT INTO admins (name, email, password)
-            VALUES (%s, %s, %s)
-            """,
-            (name, email, hashed_password)
-        )
-
-        db.commit()
+    cursor = db.cursor()
+    cursor.execute("SELECT id FROM admins WHERE email = %s", (email,))
+    if cursor.fetchone():
         cursor.close()
+        return "An admin with this email already exists.", 409
 
-        return "Admin registered successfully!"
+    hashed_password = generate_password_hash(password)
+    cursor.execute(
+        """
+        INSERT INTO admins (name, email, password)
+        VALUES (%s, %s, %s)
+        """,
+        (name, email, hashed_password)
+    )
+    db.commit()
+    cursor.close()
 
-    return render_template("admin_register.html")
+    return redirect(url_for("admin_dashboard" if "admin_id" in session else "admin_login"))
    
 # =========================
 # Admin Login
@@ -253,15 +266,16 @@ def admin_register():
 
 @app.route("/admin_login", methods=["GET", "POST"])
 def admin_login():
+    if "admin_id" in session:
+        return redirect(url_for("admin_dashboard"))
 
     if request.method == "GET":
         return render_template("admin_login.html")
 
-    email = request.form["email"]
-    password = request.form["password"]
+    email = request.form.get("email", "").strip().lower()
+    password = request.form.get("password", "")
 
     cursor = db.cursor()
-
     cursor.execute(
         """
         SELECT id, name, email, password
@@ -270,33 +284,49 @@ def admin_login():
         """,
         (email,)
     )
-
     admin = cursor.fetchone()
-
     cursor.close()
 
-    if not admin:
-        return "Invalid admin email or password!"
+    if not admin or not check_password_hash(admin[3], password):
+        return "Invalid admin email or password!", 401
 
-    if not check_password_hash(admin[3], password):
-        return "Invalid admin email or password!"
-
+    # Start a clean authenticated admin session.
+    session.clear()
     session["admin_id"] = admin[0]
     session["admin_name"] = admin[1]
     session["admin_email"] = admin[2]
 
-    return "Admin login successful!"
+    return redirect(url_for("admin_dashboard"))
+
+
 # =========================
 # Admin Dashboard
 # =========================
 
+@app.route("/admin")
 @app.route("/admin_dashboard")
 def admin_dashboard():
-
     if "admin_id" not in session:
         return redirect(url_for("admin_login"))
 
-    return render_template("admin_dashboard.html")    
+    cursor = db.cursor()
+    stats = {}
+
+    count_queries = {
+        "users": "SELECT COUNT(*) FROM users",
+        "resumes": "SELECT COUNT(*) FROM resumes",
+        "jobs": "SELECT COUNT(*) FROM jobs",
+        "applications": "SELECT COUNT(*) FROM job_applications",
+        "pending": "SELECT COUNT(*) FROM job_applications WHERE status = 'Applied'",
+        "shortlisted": "SELECT COUNT(*) FROM job_applications WHERE status = 'Shortlisted'"
+    }
+
+    for key, query in count_queries.items():
+        cursor.execute(query)
+        stats[key] = cursor.fetchone()[0]
+
+    cursor.close()
+    return render_template("admin_dashboard.html", stats=stats)    
 
 # =========================
 # Admin - View Applications
@@ -889,24 +919,14 @@ def admin_add_job():
 # Admin - Delete Job
 # =========================
 
-@app.route("/admin_delete_job/<int:job_id>")
+@app.route("/admin_delete_job/<int:job_id>", methods=["POST"])
 def admin_delete_job(job_id):
-
     if "admin_id" not in session:
         return redirect(url_for("admin_login"))
 
     cursor = db.cursor()
-
-    cursor.execute(
-        """
-        DELETE FROM jobs
-        WHERE id = %s
-        """,
-        (job_id,)
-    )
-
+    cursor.execute("DELETE FROM jobs WHERE id = %s", (job_id,))
     db.commit()
-
     cursor.close()
 
     return redirect(url_for("admin_jobs"))    
@@ -915,13 +935,9 @@ def admin_delete_job(job_id):
 # Admin - Logout
 # =========================
 
-@app.route("/admin_logout")
+@app.route("/admin_logout", methods=["GET", "POST"])
 def admin_logout():
-
-    session.pop("admin_id", None)
-    session.pop("admin_name", None)
-    session.pop("admin_email", None)
-
+    session.clear()
     return redirect(url_for("admin_login"))
 
 @app.errorhandler(404)
